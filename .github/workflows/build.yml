@@ -20,12 +20,12 @@ jobs:
       - name: Select Xcode
         run: xcodebuild -version
 
-      - name: Patch Xcode project, entitlements, OpenGL ES 3.0 shaders, and iPad AUv3 scaling
+      - name: Patch Xcode project, shaders, Retina full-screen UI, and starter wavetables/LFOs
         run: |
-          python3 - <<'EOF'
+          python3 - <<'PY'
           from pathlib import Path
 
-          # 1. Xcode project: NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1, remove legacy IAA entitlement
+          # 1. Define NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1 and remove legacy IAA entitlements
           pbx = Path("plugin/builds/iOS/Vial.xcodeproj/project.pbxproj")
           text = pbx.read_text()
           old_def = '"JUCE_CONTENT_SHARING=1",'
@@ -51,7 +51,7 @@ jobs:
               assert old_frag in s, f"Missing fragment shader header in {path_str}"
               p.write_text(s.replace(old_frag, new_frag))
 
-          # 4. Keep JUCE UI layout/touch in 1x iPad points (OpenGL still renders at Retina via getRenderingScale)
+          # 4. Keep layout & touch 1:1 on iOS while rasterizing all OpenGL image textures at full 2x Retina
           ss = Path("src/interface/editor_sections/synth_section.cpp")
           sstext = ss.read_text()
           old_ds = "float SynthSection::getDisplayScale() const {"
@@ -59,9 +59,84 @@ jobs:
           assert old_ds in sstext
           ss.write_text(sstext.replace(old_ds, new_ds, 1))
 
-          # 5. Fix aspect-ratio fit & centering math in FullInterface::resized() for AUv3 host windows
+          img = Path("src/interface/editor_components/open_gl_image_component.cpp")
+          imgtext = img.read_text()
+          old_px = "  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;"
+          new_px = (
+              "#if JUCE_IOS\n"
+              "  const auto* primary_display = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n"
+              "  int pixel_scale = std::max<int>(1, std::round(primary_display ? primary_display->scale : 2.0f));\n"
+              "#else\n"
+              "  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n"
+              "#endif"
+          )
+          assert old_px in imgtext, "Missing OpenGlImageComponent pixel_scale target"
+          img.write_text(imgtext.replace(old_px, new_px, 1))
+
+          # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_ / pixel_multiple_
           fi = Path("src/interface/editor_sections/full_interface.cpp")
           fitext = fi.read_text()
+
+          old_bg1 = "  background_.lock();\n  Graphics g(background_image_);\n  paintChildBackground(g, child);"
+          new_bg1 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  paintChildBackground(g, child);"
+          assert old_bg1 in fitext, "Missing repaintChildBackground"
+          fitext = fitext.replace(old_bg1, new_bg1, 1)
+
+          old_bg2 = "  background_.lock();\n  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);"
+          new_bg2 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  int padding = findValue(Skin::kPadding);"
+          assert old_bg2 in fitext, "Missing repaintSynthesisSection"
+          fitext = fitext.replace(old_bg2, new_bg2, 1)
+
+          old_bg3 = "  background_.lock();\n  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);"
+          new_bg3 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  paintOpenGlBackground(g, component);"
+          assert old_bg3 in fitext, "Missing repaintOpenGlBackground"
+          fitext = fitext.replace(old_bg3, new_bg3, 1)
+
+          old_redo = (
+              "  int width = std::ceil(display_scale_ * getWidth());\n"
+              "  int height = std::ceil(display_scale_ * getHeight());\n"
+              "  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n"
+              "    return;\n"
+              "\n"
+              "  ScopedLock open_gl_lock(open_gl_critical_section_);\n"
+              "  background_.lock();\n"
+              "  background_image_ = Image(Image::RGB, width, height, true);\n"
+              "  Graphics g(background_image_);\n"
+              "  paintBackground(g);"
+          )
+          new_redo = (
+              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n"
+              "  int width = std::ceil(bg_scale * getWidth());\n"
+              "  int height = std::ceil(bg_scale * getHeight());\n"
+              "  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n"
+              "    return;\n"
+              "\n"
+              "  ScopedLock open_gl_lock(open_gl_critical_section_);\n"
+              "  background_.lock();\n"
+              "  background_image_ = Image(Image::RGB, width, height, true);\n"
+              "  Graphics g(background_image_);\n"
+              "  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));\n"
+              "  paintBackground(g);"
+          )
+          assert old_redo in fitext, "Missing redoBackground"
+          fitext = fitext.replace(old_redo, new_redo, 1)
+
+          old_rep = (
+              "  display_scale_ = getDisplayScale();\n"
+              "  pixel_multiple_ = std::max<int>(1, display_scale_);"
+          )
+          new_rep = (
+              "  display_scale_ = getDisplayScale();\n"
+              "#if JUCE_IOS\n"
+              "  const auto* primary_display = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n"
+              "  pixel_multiple_ = std::max<int>(1, std::round(primary_display ? primary_display->scale : 2.0f));\n"
+              "#else\n"
+              "  pixel_multiple_ = std::max<int>(1, display_scale_);\n"
+              "#endif"
+          )
+          assert old_rep in fitext, "Missing checkShouldReposition"
+          fitext = fitext.replace(old_rep, new_rep, 1)
+
           old_resize = """  int left = 0;
             int top = 0;
             int width = std::ceil(getWidth() * display_scale_);
@@ -82,118 +157,31 @@ jobs:
               top = (getHeight() - height) / 2;
             }"""
           old_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in old_resize.splitlines())
-          new_resize = """  int total_width = std::ceil(getWidth() * display_scale_);
-            int total_height = std::ceil(getHeight() * display_scale_);
-            int left = 0;
+          new_resize = """  int left = 0;
             int top = 0;
-            int width = total_width;
-            int height = total_height;
+            int width = std::ceil(getWidth() * display_scale_);
+            int height = std::ceil(getHeight() * display_scale_);
+            Rectangle<int> bounds(0, 0, width, height);
 
             float width_ratio = getWidth() / (1.0f * vital::kDefaultWindowWidth);
-            float ratio = width_ratio * display_scale_;
             float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);
-            if (width_ratio > height_ratio + 1.0f / vital::kDefaultWindowHeight) {
-              ratio = height_ratio * display_scale_;
-              width = std::round(height_ratio * vital::kDefaultWindowWidth * display_scale_);
-              left = (total_width - width) / 2;
-            }
-            if (height_ratio > width_ratio + 1.0f / vital::kDefaultWindowHeight) {
-              ratio = width_ratio * display_scale_;
-              height = std::round(width_ratio * vital::kDefaultWindowHeight * display_scale_);
-              top = (total_height - height) / 2;
-            }
-            Rectangle<int> bounds(left, top, width, height);"""
+            float ratio = std::min(width_ratio, height_ratio) * display_scale_;"""
           new_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in new_resize.splitlines())
           assert old_resize in fitext, "Missing FullInterface::resized block"
           fitext = fitext.replace(old_resize, new_resize, 1)
-          fitext = fitext.replace("wavetable_edits_[i]->setBounds(left, 0, width, height);", "wavetable_edits_[i]->setBounds(left, top, width, height);")
-          fitext = fitext.replace("width - main_bounds.getX(), main_bounds.getHeight()", "left + width - main_bounds.getX(), main_bounds.getHeight()")
           fi.write_text(fitext)
-          print("All patches applied cleanly.")
-          EOF
 
-      - name: Build unsigned Standalone + AUv3 app
-        run: |
-          set -o pipefail
-          xcodebuild \
-            -project plugin/builds/iOS/Vial.xcodeproj \
-            -target "Vial - Standalone Plugin" \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination "generic/platform=iOS" \
-            ARCHS=arm64 \
-            ONLY_ACTIVE_ARCH=NO \
-            IPHONEOS_DEPLOYMENT_TARGET=13.0 \
-            ENABLE_BITCODE=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            DEVELOPMENT_TEAM="" \
-            build | tee xcodebuild.log
-
-      - name: Package unsigned IPA
-        run: |
-          APP_PATH=$(find plugin/builds/iOS/build -maxdepth 3 -name "Vial.app" -type d | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "Error: Vial.app not found"
-            exit 1
-          fi
-
-          if [ ! -d "$APP_PATH/PlugIns/Vial.appex" ]; then
-            echo "Error: Vial.appex (AUv3) was not embedded inside Vial.app"
-            exit 1
-          fi
-
-          APP_ID="com.vial.ipad"
-          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP_PATH/Info.plist"
-          for EXT in "$APP_PATH"/PlugIns/*.appex; do
-            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
-          done
-
-          for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
-            if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
-              /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices." "$APP_PATH/Info.plist"
-            fi
-          done
-
-          for PL in "$APP_PATH/Info.plist" "$APP_PATH"/PlugIns/*.appex/Info.plist; do
-            echo "== $PL"
-            for KEY in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString CFBundleVersion CFBundleName; do
-              VAL=$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$PL" 2>/dev/null || true)
-              echo "$KEY = $VAL"
-              if [ -z "$VAL" ] || [[ "$VAL" == *'$('* ]]; then
-                echo "ERROR: $KEY missing or unresolved in $PL"
-                exit 1
-              fi
-            done
-          done
-
-          mkdir -p dist/Payload
-          ditto "$APP_PATH" dist/Payload/Vial.app
-          cd dist
-          zip -qry "../Vial-iPad-AUv3-run${{ github.run_number }}.ipa" Payload
-
-      - name: Upload unsigned IPA artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Vial-iPad-AUv3-run${{ github.run_number }}
-          path: Vial-iPad-AUv3-run${{ github.run_number }}.ipa
-
-      - name: Publish IPA to GitHub Releases
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "ios-build-${{ github.run_number }}" \
-            "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
-            --repo "${{ github.repository }}" \
-            --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build with OpenGL ES 3.0 + iPad AUv3 scaling fixes. Sign with FlareStore or install with TrollStore." \
-            --prerelease
-
-      - name: Upload Xcode build log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: xcodebuild-log
-          path: xcodebuild.log
-          if-no-files-found: ignore
+          # 6. Use iOS Documents/Vial and seed starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
+          ls = Path("src/common/load_save.cpp")
+          lstext = ls.read_text()
+          old_dir = (
+              "#elif defined(__APPLE__)\n"
+              "  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n"
+              '  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n'
+              "#else"
+          )
+          new_dir = r'''#elif defined(__APPLE__)
+          #if JUCE_IOS
+            File directory = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Vial");
+            File factory_dir = directory.getChildFile("Factory");
+            if
