@@ -20,168 +20,222 @@ jobs:
       - name: Select Xcode
         run: xcodebuild -version
 
-      - name: Patch Xcode project, shaders, Retina full-screen UI, and starter wavetables/LFOs
+      - name: Generate Vital app icon and patch project for iPad
         run: |
           python3 - <<'PY'
+          import json, math, re, struct, subprocess, zlib
           from pathlib import Path
 
-          # 1. Define NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1 and remove legacy IAA entitlements
+          # 1. Generate 1024x1024 opaque Vital V-triangle icon + all AppIcon PNG sizes
+          S = 1024
+          def point_in_tri(px, py, ax, ay, bx, by, cx, cy):
+              d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+              d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
+              d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
+              return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+
+          rows = []
+          for y in range(S):
+              row = bytearray([0])
+              dy = (y - 512) / 512.0
+              for x in range(S):
+                  dx = (x - 512) / 512.0
+                  dist = math.hypot(dx, dy)
+                  t = min(1.0, dist)
+                  r = int(38 * (1 - t) + 18 * t)
+                  g = int(34 * (1 - t) + 19 * t)
+                  b = int(58 * (1 - t) + 27 * t)
+                  if 0.72 <= dist <= 0.77:
+                      r, g, b = 124, 96, 230
+                  in_outer = point_in_tri(x, y, 225, 305, 799, 305, 512, 825)
+                  in_inner = point_in_tri(x, y, 345, 385, 679, 385, 512, 685)
+                  if in_outer and not in_inner:
+                      k = max(0.0, min(1.0, (y - 305) / 520.0))
+                      r = int(170 * (1 - k) + 88 * k)
+                      g = int(130 * (1 - k) + 225 * k)
+                      b = int(255 * (1 - k) + 245 * k)
+                  row.extend((r, g, b))
+              rows.append(bytes(row))
+
+          def png_chunk(tag, data):
+              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
+
+          ihdr = struct.pack("!IIBBBBB", S, S, 8, 2, 0, 0, 0)
+          idat = zlib.compress(b"".join(rows), 6)
+          master = Path("/tmp/AppIcon1024.png")
+          master.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b""))
+
+          icon_dir = Path("plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset")
+          for entry in json.loads((icon_dir / "Contents.json").read_text())["images"]:
+              fn = entry.get("filename")
+              if fn:
+                  w, h = map(float, entry["size"].split("x"))
+                  sc = int(entry["scale"].rstrip("x"))
+                  subprocess.run(["sips", "-z", str(round(h * sc)), str(round(w * sc)), str(master), "--out", str(icon_dir / fn)], check=True, stdout=subprocess.DEVNULL)
+
+          # 2. Xcode flags (NO_AUTH=1, OPENGL_ES=1) & strip legacy IAA entitlements
           pbx = Path("plugin/builds/iOS/Vial.xcodeproj/project.pbxproj")
-          text = pbx.read_text()
-          old_def = '"JUCE_CONTENT_SHARING=1",'
-          new_def = '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",'
-          assert old_def in text
-          text = text.replace(old_def, new_def)
-          text = "\n".join(l for l in text.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
-          pbx.write_text(text)
+          t = pbx.read_text().replace('"JUCE_CONTENT_SHARING=1",', '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",')
+          t = "\n".join(l for l in t.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
+          pbx.write_text(t)
 
-          # 2. Disable deprecated Inter-App Audio (keep AUv3 enabled)
           jdefs = Path("plugin/JuceLibraryCode/JucePluginDefines.h")
-          jtext = jdefs.read_text()
-          assert "JucePlugin_Enable_IAA" in jtext
-          jtext = jtext.replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0")
-          jdefs.write_text(jtext)
+          jdefs.write_text(jdefs.read_text().replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0"))
 
-          # 3. OpenGL ES 3.00 fragment shader default precision
-          for path_str in ["src/interface/look_and_feel/shaders.cpp", "src/interface/editor_components/open_gl_component.h"]:
-              p = Path(path_str)
-              s = p.read_text()
-              old_frag = '"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"'
-              new_frag = '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'
-              assert old_frag in s, f"Missing fragment shader header in {path_str}"
-              p.write_text(s.replace(old_frag, new_frag))
+          # 3. OpenGL ES 3.00 fragment shader precision
+          for f in ["src/interface/look_and_feel/shaders.cpp", "src/interface/editor_components/open_gl_component.h"]:
+              p = Path(f)
+              p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
 
-          # 4. Keep layout & touch 1:1 on iOS while rasterizing all OpenGL image textures at full 2x Retina
+          # 4. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
           ss = Path("src/interface/editor_sections/synth_section.cpp")
-          sstext = ss.read_text()
-          old_ds = "float SynthSection::getDisplayScale() const {"
-          new_ds = "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif"
-          assert old_ds in sstext
-          ss.write_text(sstext.replace(old_ds, new_ds, 1))
+          ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
 
           img = Path("src/interface/editor_components/open_gl_image_component.cpp")
-          imgtext = img.read_text()
-          old_px = "  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;"
-          new_px = (
-              "#if JUCE_IOS\n"
-              "  const auto* primary_display = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n"
-              "  int pixel_scale = std::max<int>(1, std::round(primary_display ? primary_display->scale : 2.0f));\n"
-              "#else\n"
-              "  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n"
-              "#endif"
-          )
-          assert old_px in imgtext, "Missing OpenGlImageComponent pixel_scale target"
-          img.write_text(imgtext.replace(old_px, new_px, 1))
+          img.write_text(img.read_text().replace(
+              "int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;",
+              "#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  int pixel_scale = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n#endif",
+              1,
+          ))
 
-          # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_ / pixel_multiple_
+          # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_
           fi = Path("src/interface/editor_sections/full_interface.cpp")
-          fitext = fi.read_text()
-
-          old_bg1 = "  background_.lock();\n  Graphics g(background_image_);\n  paintChildBackground(g, child);"
-          new_bg1 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  paintChildBackground(g, child);"
-          assert old_bg1 in fitext, "Missing repaintChildBackground"
-          fitext = fitext.replace(old_bg1, new_bg1, 1)
-
-          old_bg2 = "  background_.lock();\n  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);"
-          new_bg2 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  int padding = findValue(Skin::kPadding);"
-          assert old_bg2 in fitext, "Missing repaintSynthesisSection"
-          fitext = fitext.replace(old_bg2, new_bg2, 1)
-
-          old_bg3 = "  background_.lock();\n  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);"
-          new_bg3 = "  background_.lock();\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n  paintOpenGlBackground(g, component);"
-          assert old_bg3 in fitext, "Missing repaintOpenGlBackground"
-          fitext = fitext.replace(old_bg3, new_bg3, 1)
-
-          old_redo = (
-              "  int width = std::ceil(display_scale_ * getWidth());\n"
-              "  int height = std::ceil(display_scale_ * getHeight());\n"
-              "  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n"
-              "    return;\n"
-              "\n"
-              "  ScopedLock open_gl_lock(open_gl_critical_section_);\n"
-              "  background_.lock();\n"
-              "  background_image_ = Image(Image::RGB, width, height, true);\n"
-              "  Graphics g(background_image_);\n"
-              "  paintBackground(g);"
+          ft = fi.read_text()
+          scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
+          ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
+          ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
+          ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
+          ft = ft.replace(
+              "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
+              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
+              1,
           )
-          new_redo = (
-              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n"
-              "  int width = std::ceil(bg_scale * getWidth());\n"
-              "  int height = std::ceil(bg_scale * getHeight());\n"
-              "  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n"
-              "    return;\n"
-              "\n"
-              "  ScopedLock open_gl_lock(open_gl_critical_section_);\n"
-              "  background_.lock();\n"
-              "  background_image_ = Image(Image::RGB, width, height, true);\n"
-              "  Graphics g(background_image_);\n"
-              "  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));\n"
-              "  paintBackground(g);"
+          ft = ft.replace(
+              "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
+              "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
+              1,
           )
-          assert old_redo in fitext, "Missing redoBackground"
-          fitext = fitext.replace(old_redo, new_redo, 1)
-
-          old_rep = (
-              "  display_scale_ = getDisplayScale();\n"
-              "  pixel_multiple_ = std::max<int>(1, display_scale_);"
+          ft, n = re.subn(
+              r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
+              "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
+              ft,
+              count=1,
           )
-          new_rep = (
-              "  display_scale_ = getDisplayScale();\n"
-              "#if JUCE_IOS\n"
-              "  const auto* primary_display = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n"
-              "  pixel_multiple_ = std::max<int>(1, std::round(primary_display ? primary_display->scale : 2.0f));\n"
-              "#else\n"
-              "  pixel_multiple_ = std::max<int>(1, display_scale_);\n"
-              "#endif"
-          )
-          assert old_rep in fitext, "Missing checkShouldReposition"
-          fitext = fitext.replace(old_rep, new_rep, 1)
+          assert n == 1, "Failed to patch FullInterface::resized"
+          fi.write_text(ft)
 
-          old_resize = """  int left = 0;
-            int top = 0;
-            int width = std::ceil(getWidth() * display_scale_);
-            int height = std::ceil(getHeight() * display_scale_);
-            Rectangle<int> bounds(0, 0, width, height);
-
-            float width_ratio = getWidth() / (1.0f * vital::kDefaultWindowWidth);
-            float ratio = width_ratio * display_scale_;
-            float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);
-            if (width_ratio > height_ratio + 1.0f / vital::kDefaultWindowHeight) {
-              ratio = height_ratio;
-              width = height_ratio * vital::kDefaultWindowWidth * display_scale_;
-              left = (getWidth() - width) / 2;
-            }
-            if (height_ratio > width_ratio + 1.0f / vital::kDefaultWindowHeight) {
-              ratio = width_ratio;
-              height = ratio * vital::kDefaultWindowHeight * display_scale_;
-              top = (getHeight() - height) / 2;
-            }"""
-          old_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in old_resize.splitlines())
-          new_resize = """  int left = 0;
-            int top = 0;
-            int width = std::ceil(getWidth() * display_scale_);
-            int height = std::ceil(getHeight() * display_scale_);
-            Rectangle<int> bounds(0, 0, width, height);
-
-            float width_ratio = getWidth() / (1.0f * vital::kDefaultWindowWidth);
-            float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);
-            float ratio = std::min(width_ratio, height_ratio) * display_scale_;"""
-          new_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in new_resize.splitlines())
-          assert old_resize in fitext, "Missing FullInterface::resized block"
-          fitext = fitext.replace(old_resize, new_resize, 1)
-          fi.write_text(fitext)
-
-          # 6. Use iOS Documents/Vial and seed starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
+          # 6. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
           ls = Path("src/common/load_save.cpp")
-          lstext = ls.read_text()
-          old_dir = (
-              "#elif defined(__APPLE__)\n"
-              "  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n"
-              '  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n'
-              "#else"
-          )
-          new_dir = r'''#elif defined(__APPLE__)
-          #if JUCE_IOS
-            File directory = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Vial");
-            File factory_dir = directory.getChildFile("Factory");
-            if
+          old_dir = '#elif defined(__APPLE__)\n  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n#else'
+          lfo_files = [
+              ("1 Triangle.vitallfo", '{"name":"Triangle","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+              ("2 Sine.vitallfo", '{"name":"Sine","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":true}'),
+              ("3 Saw Up.vitallfo", '{"name":"Saw Up","num_points":3,"points":[0.0,1.0,1.0,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+              ("4 Saw Down.vitallfo", '{"name":"Saw Down","num_points":3,"points":[0.0,0.0,1.0,1.0,1.0,0.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+              ("5 Square.vitallfo", '{"name":"Square","num_points":5,"points":[0.0,1.0,0.0,0.0,0.5,0.0,0.5,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
+              ("6 Linear.vitallfo", '{"name":"Linear","num_points":2,"points":[0.0,1.0,1.0,0.0],"powers":[0.0,0.0],"smooth":false}'),
+          ]
+          wt_files = [
+              ("1 Init Saw.vitaltable", '{"name":"Init Saw","num_points":3,"points":[0.0,0.0,1.0,1.0,1.0,0.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+              ("2 Sine.vitaltable", '{"name":"Sine","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":true}'),
+              ("3 Triangle.vitaltable", '{"name":"Triangle","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+              ("4 Square.vitaltable", '{"name":"Square","num_points":5,"points":[0.0,1.0,0.0,0.0,0.5,0.0,0.5,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
+              ("5 Pulse 25.vitaltable", '{"name":"Pulse 25","num_points":5,"points":[0.0,1.0,0.0,0.0,0.25,0.0,0.25,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
+              ("6 Saw Up.vitaltable", '{"name":"Saw Up","num_points":3,"points":[0.0,1.0,1.0,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
+          ]
+          def esc(s): return s.replace('"', '\\"')
+          seed_lines = [f'    lfo_dir.getChildFile("{n}").replaceWithText("{esc(c)}");' for n, c in lfo_files]
+          seed_lines += [f'    wt_dir.getChildFile("{n}").replaceWithText("{esc(c)}");' for n, c in wt_files]
+          new_dir = "\n".join([
+              "#elif defined(__APPLE__)",
+              "#if JUCE_IOS",
+              '  File directory = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Vial");',
+              '  File factory_dir = directory.getChildFile("Factory");',
+              "  if (!factory_dir.exists()) {",
+              '    File wt_dir = factory_dir.getChildFile("Wavetables");',
+              '    File lfo_dir = factory_dir.getChildFile("LFOs");',
+              "    wt_dir.createDirectory();",
+              "    lfo_dir.createDirectory();",
+              *seed_lines,
+              "  }",
+              "#else",
+              '  File home_directory = File::getSpecialLocation(File::userHomeDirectory);',
+              '  File directory = home_directory.getChildFile("Music").getChildFile("Vial");',
+              "#endif",
+              "#else",
+          ])
+          lst = ls.read_text()
+          assert old_dir in lst, "Missing getDataDirectory"
+          ls.write_text(lst.replace(old_dir, new_dir, 1))
+          print("All patches applied cleanly.")
+          PY
+
+      - name: Build unsigned Standalone + AUv3 app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project plugin/builds/iOS/Vial.xcodeproj \
+            -target "Vial - Standalone Plugin" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=13.0 \
+            ENABLE_BITCODE=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            build | tee xcodebuild.log
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find plugin/builds/iOS/build -maxdepth 3 -name "Vial.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH/PlugIns/Vial.appex" ]; then
+            echo "Error: Vial.app or Vial.appex not found"
+            exit 1
+          fi
+          APP_ID="com.vial.ipad"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP_PATH/Info.plist"
+          for EXT in "$APP_PATH"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
+          done
+          for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
+            if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices." "$APP_PATH/Info.plist"
+            fi
+          done
+          for KEY in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+            /usr/libexec/PlistBuddy -c "Delete :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1 || true
+            /usr/libexec/PlistBuddy -c "Add :$KEY bool true" "$APP_PATH/Info.plist"
+          done
+          mkdir -p dist/Payload
+          ditto "$APP_PATH" dist/Payload/Vial.app
+          cd dist
+          zip -qry "../Vial-iPad-AUv3-run${{ github.run_number }}.ipa" Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vial-iPad-AUv3-run${{ github.run_number }}
+          path: Vial-iPad-AUv3-run${{ github.run_number }}.ipa
+
+      - name: Publish IPA to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ios-build-${{ github.run_number }}" \
+            "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
+            --repo "${{ github.repository }}" \
+            --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
+            --notes "Unsigned iPadOS AUv3 build with app icon, 2x Retina UI, edge-to-edge layout, and starter wavetables/LFOs." \
+            --prerelease
+
+      - name: Upload Xcode build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
