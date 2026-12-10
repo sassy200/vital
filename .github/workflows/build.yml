@@ -1,0 +1,62 @@
+name: Build iPad AUv3 (Unsigned)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ios-auv3:
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Build unsigned Standalone + AUv3 app
+        run: |
+          xcodebuild \
+            -project plugin/builds/iOS/Vial.xcodeproj \
+            -target "Vial - Standalone Plugin" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=13.0 \
+            ENABLE_BITCODE=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH=$(find plugin/builds/iOS/build -maxdepth 3 -name "Vial.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: Vial.app not found"
+            exit 1
+          fi
+
+          if [ ! -d "$APP_PATH/PlugIns/Vial.appex" ]; then
+            echo "Error: Vial.appex (AUv3) was not embedded inside Vial.app"
+            exit 1
+          fi
+
+          mkdir -p dist/Payload
+          ditto "$APP_PATH" dist/Payload/Vial.app
+          cd dist
+          zip -qry Vial-iPad-AUv3-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vial-iPad-AUv3-unsigned
+          path: dist/Vial-iPad-AUv3-unsigned.ipa
