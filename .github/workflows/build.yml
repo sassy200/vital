@@ -7,7 +7,9 @@ on:
 
 jobs:
   build-ios-auv3:
-    runs-on: macos-15-intel
+    runs-on: macos-15
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -16,11 +18,17 @@ jobs:
           submodules: recursive
 
       - name: Select Xcode
+        run: xcodebuild -version
+
+      - name: Disable Firebase Auth for iOS Release build (NO_AUTH=1)
         run: |
-          xcodebuild -version
+          perl -pi -e 's/"JUCE_CONTENT_SHARING=1",/"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",/g' \
+            plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
+          grep -n "NO_AUTH=1" plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
 
       - name: Build unsigned Standalone + AUv3 app
         run: |
+          set -o pipefail
           xcodebuild \
             -project plugin/builds/iOS/Vial.xcodeproj \
             -target "Vial - Standalone Plugin" \
@@ -35,7 +43,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM="" \
-            build
+            build | tee xcodebuild.log
 
       - name: Package unsigned IPA
         run: |
@@ -50,13 +58,38 @@ jobs:
             exit 1
           fi
 
+          for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
+            if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices." "$APP_PATH/Info.plist"
+            fi
+          done
+
           mkdir -p dist/Payload
           ditto "$APP_PATH" dist/Payload/Vial.app
           cd dist
-          zip -qry Vial-iPad-AUv3-unsigned.ipa Payload
+          zip -qry "../Vial-iPad-AUv3-run${{ github.run_number }}.ipa" Payload
 
       - name: Upload unsigned IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Vial-iPad-AUv3-unsigned
-          path: dist/Vial-iPad-AUv3-unsigned.ipa
+          name: Vial-iPad-AUv3-run${{ github.run_number }}
+          path: Vial-iPad-AUv3-run${{ github.run_number }}.ipa
+
+      - name: Publish IPA to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ios-build-${{ github.run_number }}" \
+            "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
+            --repo "${{ github.repository }}" \
+            --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
+            --notes "Unsigned iPadOS AUv3 build. Install with TrollStore, AltStore/SideStore (Keep App Extensions), or sign in FlareStore." \
+            --prerelease
+
+      - name: Upload Xcode build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
