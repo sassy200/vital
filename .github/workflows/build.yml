@@ -20,25 +20,97 @@ jobs:
       - name: Select Xcode
         run: xcodebuild -version
 
-      - name: Patch Xcode project, entitlements, and OpenGL ES 3.0 shaders
+      - name: Patch Xcode project, entitlements, OpenGL ES 3.0 shaders, and iPad AUv3 scaling
         run: |
-          # 1. Define NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1 and remove legacy IAA entitlements
-          perl -pi -e 's/"JUCE_CONTENT_SHARING=1",/"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",/g' \
-            plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
-          perl -ni -e 'print unless /CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin\.entitlements";/' \
-            plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
+          python3 - <<'EOF'
+          from pathlib import Path
+
+          # 1. Xcode project: NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1, remove legacy IAA entitlement
+          pbx = Path("plugin/builds/iOS/Vial.xcodeproj/project.pbxproj")
+          text = pbx.read_text()
+          old_def = '"JUCE_CONTENT_SHARING=1",'
+          new_def = '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",'
+          assert old_def in text
+          text = text.replace(old_def, new_def)
+          text = "\n".join(l for l in text.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
+          pbx.write_text(text)
 
           # 2. Disable deprecated Inter-App Audio (keep AUv3 enabled)
-          perl -pi -e 's/#define JucePlugin_Enable_IAA\s+1/#define JucePlugin_Enable_IAA             0/' \
-            plugin/JuceLibraryCode/JucePluginDefines.h
+          jdefs = Path("plugin/JuceLibraryCode/JucePluginDefines.h")
+          jtext = jdefs.read_text()
+          assert "JucePlugin_Enable_IAA" in jtext
+          jtext = jtext.replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0")
+          jdefs.write_text(jtext)
 
-          # 3. Add required default float precision for OpenGL ES 3.00 fragment shaders
-          for F in src/interface/look_and_feel/shaders.cpp src/interface/editor_components/open_gl_component.h; do
-            perl -pi -e 's/"#version 300 es\\n"\)\s*\+\s*"out mediump vec4 fragColor;\\n"/"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"/g' "$F"
-          done
+          # 3. OpenGL ES 3.00 fragment shader default precision
+          for path_str in ["src/interface/look_and_feel/shaders.cpp", "src/interface/editor_components/open_gl_component.h"]:
+              p = Path(path_str)
+              s = p.read_text()
+              old_frag = '"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"'
+              new_frag = '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'
+              assert old_frag in s, f"Missing fragment shader header in {path_str}"
+              p.write_text(s.replace(old_frag, new_frag))
 
-          grep -n "OPENGL_ES=1" plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
-          grep -n "precision mediump float" src/interface/look_and_feel/shaders.cpp src/interface/editor_components/open_gl_component.h
+          # 4. Keep JUCE UI layout/touch in 1x iPad points (OpenGL still renders at Retina via getRenderingScale)
+          ss = Path("src/interface/editor_sections/synth_section.cpp")
+          sstext = ss.read_text()
+          old_ds = "float SynthSection::getDisplayScale() const {"
+          new_ds = "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif"
+          assert old_ds in sstext
+          ss.write_text(sstext.replace(old_ds, new_ds, 1))
+
+          # 5. Fix aspect-ratio fit & centering math in FullInterface::resized() for AUv3 host windows
+          fi = Path("src/interface/editor_sections/full_interface.cpp")
+          fitext = fi.read_text()
+          old_resize = """  int left = 0;
+            int top = 0;
+            int width = std::ceil(getWidth() * display_scale_);
+            int height = std::ceil(getHeight() * display_scale_);
+            Rectangle<int> bounds(0, 0, width, height);
+
+            float width_ratio = getWidth() / (1.0f * vital::kDefaultWindowWidth);
+            float ratio = width_ratio * display_scale_;
+            float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);
+            if (width_ratio > height_ratio + 1.0f / vital::kDefaultWindowHeight) {
+              ratio = height_ratio;
+              width = height_ratio * vital::kDefaultWindowWidth * display_scale_;
+              left = (getWidth() - width) / 2;
+            }
+            if (height_ratio > width_ratio + 1.0f / vital::kDefaultWindowHeight) {
+              ratio = width_ratio;
+              height = ratio * vital::kDefaultWindowHeight * display_scale_;
+              top = (getHeight() - height) / 2;
+            }"""
+          old_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in old_resize.splitlines())
+          new_resize = """  int total_width = std::ceil(getWidth() * display_scale_);
+            int total_height = std::ceil(getHeight() * display_scale_);
+            int left = 0;
+            int top = 0;
+            int width = total_width;
+            int height = total_height;
+
+            float width_ratio = getWidth() / (1.0f * vital::kDefaultWindowWidth);
+            float ratio = width_ratio * display_scale_;
+            float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);
+            if (width_ratio > height_ratio + 1.0f / vital::kDefaultWindowHeight) {
+              ratio = height_ratio * display_scale_;
+              width = std::round(height_ratio * vital::kDefaultWindowWidth * display_scale_);
+              left = (total_width - width) / 2;
+            }
+            if (height_ratio > width_ratio + 1.0f / vital::kDefaultWindowHeight) {
+              ratio = width_ratio * display_scale_;
+              height = std::round(width_ratio * vital::kDefaultWindowHeight * display_scale_);
+              top = (total_height - height) / 2;
+            }
+            Rectangle<int> bounds(left, top, width, height);"""
+          new_resize = "\n".join(line[10:] if line.startswith("          ") else line for line in new_resize.splitlines())
+          assert old_resize in fitext, "Missing FullInterface::resized block"
+          fitext = fitext.replace(old_resize, new_resize, 1)
+          fitext = fitext.replace("wavetable_edits_[i]->setBounds(left, 0, width, height);", "wavetable_edits_[i]->setBounds(left, top, width, height);")
+          fitext = fitext.replace("width - main_bounds.getX(), main_bounds.getHeight()", "left + width - main_bounds.getX(), main_bounds.getHeight()")
+          fi.write_text(fitext)
+          print("All patches applied cleanly.")
+          EOF
 
       - name: Build unsigned Standalone + AUv3 app
         run: |
@@ -72,21 +144,18 @@ jobs:
             exit 1
           fi
 
-          # Clean paired bundle IDs for FlareStore / iPadOS AUv3 registration
           APP_ID="com.vial.ipad"
           /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP_PATH/Info.plist"
           for EXT in "$APP_PATH"/PlugIns/*.appex; do
             /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
           done
 
-          # Ensure required iPadOS audio/MIDI privacy descriptions are present
           for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
             if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
               /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices." "$APP_PATH/Info.plist"
             fi
           done
 
-          # Validate Info.plist keys on both app and AUv3 extension
           for PL in "$APP_PATH/Info.plist" "$APP_PATH"/PlugIns/*.appex/Info.plist; do
             echo "== $PL"
             for KEY in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString CFBundleVersion CFBundleName; do
@@ -118,7 +187,7 @@ jobs:
             "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
             --repo "${{ github.repository }}" \
             --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build with OpenGL ES 3.0 shader fixes. Sign with FlareStore or install with TrollStore." \
+            --notes "Unsigned iPadOS AUv3 build with OpenGL ES 3.0 + iPad AUv3 scaling fixes. Sign with FlareStore or install with TrollStore." \
             --prerelease
 
       - name: Upload Xcode build log on failure
