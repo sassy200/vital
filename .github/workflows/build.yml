@@ -20,11 +20,25 @@ jobs:
       - name: Select Xcode
         run: xcodebuild -version
 
-      - name: Disable Firebase Auth for iOS Release build (NO_AUTH=1)
+      - name: Patch Xcode project, entitlements, and OpenGL ES 3.0 shaders
         run: |
-          perl -pi -e 's/"JUCE_CONTENT_SHARING=1",/"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",/g' \
+          # 1. Define NO_AUTH=1, OPENGL_ES=1, GLES_SILENCE_DEPRECATION=1 and remove legacy IAA entitlements
+          perl -pi -e 's/"JUCE_CONTENT_SHARING=1",/"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",/g' \
             plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
-          grep -n "NO_AUTH=1" plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
+          perl -ni -e 'print unless /CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin\.entitlements";/' \
+            plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
+
+          # 2. Disable deprecated Inter-App Audio (keep AUv3 enabled)
+          perl -pi -e 's/#define JucePlugin_Enable_IAA\s+1/#define JucePlugin_Enable_IAA             0/' \
+            plugin/JuceLibraryCode/JucePluginDefines.h
+
+          # 3. Add required default float precision for OpenGL ES 3.00 fragment shaders
+          for F in src/interface/look_and_feel/shaders.cpp src/interface/editor_components/open_gl_component.h; do
+            perl -pi -e 's/"#version 300 es\\n"\)\s*\+\s*"out mediump vec4 fragColor;\\n"/"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"/g' "$F"
+          done
+
+          grep -n "OPENGL_ES=1" plugin/builds/iOS/Vial.xcodeproj/project.pbxproj
+          grep -n "precision mediump float" src/interface/look_and_feel/shaders.cpp src/interface/editor_components/open_gl_component.h
 
       - name: Build unsigned Standalone + AUv3 app
         run: |
@@ -58,10 +72,31 @@ jobs:
             exit 1
           fi
 
+          # Clean paired bundle IDs for FlareStore / iPadOS AUv3 registration
+          APP_ID="com.vial.ipad"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID" "$APP_PATH/Info.plist"
+          for EXT in "$APP_PATH"/PlugIns/*.appex; do
+            /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_ID.auv3" "$EXT/Info.plist"
+          done
+
+          # Ensure required iPadOS audio/MIDI privacy descriptions are present
           for KEY in NSMicrophoneUsageDescription NSBluetoothAlwaysUsageDescription; do
             if ! /usr/libexec/PlistBuddy -c "Print :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1; then
               /usr/libexec/PlistBuddy -c "Add :$KEY string This app uses audio input and MIDI devices." "$APP_PATH/Info.plist"
             fi
+          done
+
+          # Validate Info.plist keys on both app and AUv3 extension
+          for PL in "$APP_PATH/Info.plist" "$APP_PATH"/PlugIns/*.appex/Info.plist; do
+            echo "== $PL"
+            for KEY in CFBundleIdentifier CFBundleExecutable CFBundleShortVersionString CFBundleVersion CFBundleName; do
+              VAL=$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$PL" 2>/dev/null || true)
+              echo "$KEY = $VAL"
+              if [ -z "$VAL" ] || [[ "$VAL" == *'$('* ]]; then
+                echo "ERROR: $KEY missing or unresolved in $PL"
+                exit 1
+              fi
+            done
           done
 
           mkdir -p dist/Payload
@@ -83,7 +118,7 @@ jobs:
             "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
             --repo "${{ github.repository }}" \
             --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build. Install with TrollStore, AltStore/SideStore (Keep App Extensions), or sign in FlareStore." \
+            --notes "Unsigned iPadOS AUv3 build with OpenGL ES 3.0 shader fixes. Sign with FlareStore or install with TrollStore." \
             --prerelease
 
       - name: Upload Xcode build log on failure
