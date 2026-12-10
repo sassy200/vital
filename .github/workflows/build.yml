@@ -2,11 +2,11 @@ name: Build iPad AUv3 (Unsigned)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
 
 jobs:
-  build-ios:
+  build-ios-auv3:
     runs-on: macos-26-intel
     permissions:
       contents: write
@@ -22,7 +22,7 @@ jobs:
 
       - name: Generate Vital app icon and patch project for iPad
         run: |
-          python3 - <<'EOF'
+          python3 - <<'PY'
           import json, math, re, struct, subprocess, zlib
           from pathlib import Path
 
@@ -63,150 +63,68 @@ jobs:
           ihdr = struct.pack("!IIBBBBB", S, S, 8, 2, 0, 0, 0)
           idat = zlib.compress(b"".join(rows), 6)
           master = Path("/tmp/AppIcon1024.png")
-          master.write_bytes(bytes([137, 80, 78, 71, 13, 10, 26, 10]) + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b""))
+          master.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b""))
 
-          appiconset = Path("plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset")
-          appiconset.mkdir(parents=True, exist_ok=True)
-          sizes = [
-              ("20x20", "ipad", "1x", 20), ("20x20", "ipad", "2x", 40),
-              ("29x29", "ipad", "1x", 29), ("29x29", "ipad", "2x", 58),
-              ("40x40", "ipad", "1x", 40), ("40x40", "ipad", "2x", 80),
-              ("76x76", "ipad", "1x", 76), ("76x76", "ipad", "2x", 152),
-              ("83.5x83.5", "ipad", "2x", 167),
-              ("1024x1024", "ios-marketing", "1x", 1024),
-          ]
-          contents_images = []
-          for sz_str, idiom, scale, px in sizes:
-              fn = f"icon_{px}.png"
-              subprocess.run(["sips", "-z", str(px), str(px), str(master), "--out", str(appiconset / fn)], check=True, stdout=subprocess.DEVNULL)
-              contents_images.append({"size": sz_str, "idiom": idiom, "filename": fn, "scale": scale})
-          (appiconset / "Contents.json").write_text(json.dumps({"images": contents_images, "info": {"version": 1, "author": "xcode"}}, indent=2))
+          icon_dir = Path("plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset")
+          for entry in json.loads((icon_dir / "Contents.json").read_text())["images"]:
+              fn = entry.get("filename")
+              if fn:
+                  w, h = map(float, entry["size"].split("x"))
+                  sc = int(entry["scale"].rstrip("x"))
+                  subprocess.run(["sips", "-z", str(round(h * sc)), str(round(w * sc)), str(master), "--out", str(icon_dir / fn)], check=True, stdout=subprocess.DEVNULL)
 
-          # 2. CMakeLists.txt: iOS target options, formats
-          cm = Path("CMakeLists.txt")
-          txt = cm.read_text().replace("cmake_minimum_required(VERSION 3.22)", "cmake_minimum_required(VERSION 3.22)\nif(POLICY CMP0200)\n  cmake_policy(SET CMP0200 NEW)\nendif()")
-          if "FORMATS AUv3 Standalone" not in txt:
-              txt = txt.replace("FORMATS Standalone", "FORMATS AUv3 Standalone")
-          if "IPHONEOS_DEPLOYMENT_TARGET" not in txt:
-              txt += '\nset(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "" FORCE)\nset(CMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "13.0" CACHE STRING "" FORCE)\n'
-          cm.write_text(txt)
-
-          # 3. Projucer / Xcode config: OpenGL ES, No Auth, disable IAA
+          # 2. Xcode flags (NO_AUTH=1, OPENGL_ES=1) & strip legacy IAA entitlements
           pbx = Path("plugin/builds/iOS/Vial.xcodeproj/project.pbxproj")
-          if pbx.exists():
-              t = pbx.read_text().replace('"JUCE_CONTENT_SHARING=1",', '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",')
-              t = "\n".join(l for l in t.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
-              pbx.write_text(t)
-          jdefs = Path("plugin/JuceLibraryCode/JucePluginDefines.h")
-          if jdefs.exists():
-              jdefs.write_text(jdefs.read_text().replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0"))
+          t = pbx.read_text().replace('"JUCE_CONTENT_SHARING=1",', '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",')
+          t = "\n".join(l for l in t.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
+          pbx.write_text(t)
 
-          # 4. OpenGL ES 3.00 fragment shader precision
+          jdefs = Path("plugin/JuceLibraryCode/JucePluginDefines.h")
+          jdefs.write_text(jdefs.read_text().replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0"))
+
+          # 3. OpenGL ES 3.00 fragment shader precision
           for f in ["src/interface/look_and_feel/shaders.cpp", "src/interface/editor_components/open_gl_component.h"]:
               p = Path(f)
-              if p.exists():
-                  p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
+              p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
 
-          # 5. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
+          # 4. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
           ss = Path("src/interface/editor_sections/synth_section.cpp")
-          if ss.exists():
-              ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
+          ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
 
           img = Path("src/interface/editor_components/open_gl_image_component.cpp")
-          if img.exists():
-              img.write_text(img.read_text().replace(
-                  "int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;",
-                  "#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  int pixel_scale = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n#endif",
-                  1,
-              ))
+          img.write_text(img.read_text().replace(
+              "int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;",
+              "#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  int pixel_scale = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n#endif",
+              1,
+          ))
 
-          # 6. Edge-to-edge full-screen iPad layout + 2x Retina background_image_
+          # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_
           fi = Path("src/interface/editor_sections/full_interface.cpp")
-          if fi.exists():
-              ft = fi.read_text()
-              scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
-              ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
-              ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
-              ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
-              ft = ft.replace(
-                  "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
-                  "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
-                  1,
-              )
-              ft = ft.replace(
-                  "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
-                  "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
-                  1,
-              )
-              ft, n = re.subn(
-                  r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
-                  "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
-                  ft,
-                  count=1,
-              )
-              assert n == 1, "Failed to patch FullInterface::resized"
-              ft = ft.replace(
-                  "void FullInterface::loadWavetableFile(int index, const File& wavetable) {\n  if (wavetable_edits_[index])",
-                  "void FullInterface::loadWavetableFile(int index, const File& wavetable) {\n  ScopedLock lock(open_gl_critical_section_);\n  if (wavetable_edits_[index])",
-                  1
-              )
-              ft = ft.replace(
-                  "void FullInterface::loadWavetable(int index, json& wavetable_data) {\n  if (wavetable_edits_[index])",
-                  "void FullInterface::loadWavetable(int index, json& wavetable_data) {\n  ScopedLock lock(open_gl_critical_section_);\n  if (wavetable_edits_[index])",
-                  1
-              )
-              ft = ft.replace(
-                  "void FullInterface::loadDefaultWavetable(int index) {\n  if (wavetable_edits_[index])",
-                  "void FullInterface::loadDefaultWavetable(int index) {\n  ScopedLock lock(open_gl_critical_section_);\n  if (wavetable_edits_[index])",
-                  1
-              )
-              fi.write_text(ft)
+          ft = fi.read_text()
+          scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
+          ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
+          ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
+          ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
+          ft = ft.replace(
+              "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
+              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
+              1,
+          )
+          ft = ft.replace(
+              "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
+              "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
+              1,
+          )
+          ft, n = re.subn(
+              r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
+              "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
+              ft,
+              count=1,
+          )
+          assert n == 1, "Failed to patch FullInterface::resized"
+          fi.write_text(ft)
 
-          # 7. Fix Popup List width and texture scaling for Retina iOS (fixes filter popout glitch)
-          pb = Path("src/interface/editor_sections/popup_browser.cpp")
-          if pb.exists():
-              pbt = pb.read_text()
-              pbt = pbt.replace(
-                  "  float image_width = vital::utils::nextPowerOfTwo(getWidth());\n  float image_height = vital::utils::nextPowerOfTwo(rows_.getImageHeight());\n  float width_ratio = image_width / getWidth();\n  float height_ratio = image_height / (getPixelMultiple() * getHeight());",
-                  "  int mult = getPixelMultiple();\n  float image_width = vital::utils::nextPowerOfTwo(rows_.getImageWidth());\n  float image_height = vital::utils::nextPowerOfTwo(rows_.getImageHeight());\n  float width_ratio = image_width / (mult * getWidth());\n  float height_ratio = image_height / (mult * getHeight());",
-                  1
-              )
-              pbt = pbt.replace(
-                  "    max_width = std::max(max_width, font.getStringWidth(selections_.items[i].name) / getPixelMultiple() + buffer);",
-                  "#if JUCE_IOS\n    max_width = std::max(max_width, font.getStringWidth(selections_.items[i].name) + buffer);\n#else\n    max_width = std::max(max_width, font.getStringWidth(selections_.items[i].name) / getPixelMultiple() + buffer);\n#endif",
-                  1
-              )
-              pb.write_text(pbt)
-
-          # 8. Make Oscillator waveform switching immediate and glitch-free
-          osc_p = Path("src/interface/editor_sections/oscillator_section.cpp")
-          if osc_p.exists():
-              osct = osc_p.read_text()
-              osct = osct.replace(
-                  "    preset_selector_->setText(wavetable_file.getFileNameWithoutExtension());\n    wavetable_->repaintBackground();",
-                  "    preset_selector_->setText(wavetable_file.getFileNameWithoutExtension());\n    wavetable_->setDirty();\n    wavetable_->repaintBackground();",
-                  1
-              )
-              osc_p.write_text(osct)
-
-          w3d_h = Path("src/interface/editor_components/wavetable_3d.h")
-          if w3d_h.exists():
-              w3dht = w3d_h.read_text()
-              if "last_version_" not in w3dht:
-                  w3dht = w3dht.replace("    int last_spectral_morph_type_;", "    int last_version_ = -1;\n    int last_spectral_morph_type_;", 1)
-                  w3d_h.write_text(w3dht)
-
-          w3d_p = Path("src/interface/editor_components/wavetable_3d.cpp")
-          if w3d_p.exists():
-              w3dt = w3d_p.read_text()
-              w3dt = w3dt.replace(
-                  "  bool new_morph = last_spectral_morph_type_ != spectral_morph_type_ ||\n                   last_distortion_type_ != distortion_type_ ||\n                   last_render_type_ != render_type_ || last_loading_wavetable_ != loading_wavetable_;\n  last_spectral_morph_type_ = spectral_morph_type_;\n  last_distortion_type_ = distortion_type_;\n  last_render_type_ = render_type_;\n  last_loading_wavetable_ = loading_wavetable_;",
-                  "  int cur_ver = wavetable_ ? wavetable_->getVersion() : 0;\n  bool new_morph = last_spectral_morph_type_ != spectral_morph_type_ ||\n                   last_distortion_type_ != distortion_type_ ||\n                   last_render_type_ != render_type_ || last_loading_wavetable_ != loading_wavetable_ ||\n                   last_version_ != cur_ver;\n  last_spectral_morph_type_ = spectral_morph_type_;\n  last_distortion_type_ = distortion_type_;\n  last_render_type_ = render_type_;\n  last_loading_wavetable_ = loading_wavetable_;\n  last_version_ = cur_ver;",
-                  1
-              )
-              w3d_p.write_text(w3dt)
-
-          # 9. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs + hasDataDirectory fix
+          # 6. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
           ls = Path("src/common/load_save.cpp")
           old_dir = '#elif defined(__APPLE__)\n  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n#else'
           lfo_files = [
@@ -246,15 +164,11 @@ jobs:
               "#endif",
               "#else",
           ])
-          if ls.exists():
-              lst = ls.read_text()
-              assert old_dir in lst, "Missing getDataDirectory"
-              lst = lst.replace(old_dir, new_dir, 1)
-              lst = lst.replace("bool LoadSave::hasDataDirectory() {\n  json data = getConfigJson();", "bool LoadSave::hasDataDirectory() {\n#if JUCE_IOS\n  return getDataDirectory().exists();\n#endif\n  json data = getConfigJson();", 1)
-              ls.write_text(lst)
-
-          print("All iPad patches applied successfully.")
-          EOF
+          lst = ls.read_text()
+          assert old_dir in lst, "Missing getDataDirectory"
+          ls.write_text(lst.replace(old_dir, new_dir, 1))
+          print("All patches applied cleanly.")
+          PY
 
       - name: Build unsigned Standalone + AUv3 app
         run: |
@@ -315,7 +229,7 @@ jobs:
             "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
             --repo "${{ github.repository }}" \
             --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build with fixed Filter popup menu, glitch-free wavetable switching, app icon, 2x Retina sharpness, edge-to-edge layout, and starter wavetables/LFOs." \
+            --notes "Unsigned iPadOS AUv3 build with app icon, 2x Retina UI, edge-to-edge layout, and starter wavetables/LFOs." \
             --prerelease
 
       - name: Upload Xcode build log on failure
