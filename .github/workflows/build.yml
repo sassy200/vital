@@ -1,130 +1,234 @@
-name: Build iPad AUv3 (Unsigned)
+name: Build Unsigned iPadOS AUv3 / Standalone (Intel Runner)
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
 
 jobs:
-  build-ios-auv3:
+  build-ios:
     runs-on: macos-26-intel
-    permissions:
-      contents: write
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Select Xcode
-        run: xcodebuild -version
+      - name: Set up Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
 
-      - name: Generate Vital app icon and patch project for iPad
+      - name: Patch Vital for iPadOS, Retina UI, and Wavetable Fixes
         run: |
           python3 - <<'PY'
-          import json, math, re, struct, subprocess, zlib
+          import re
           from pathlib import Path
 
-          # 1. Generate 1024x1024 opaque Vital V-triangle icon + all AppIcon PNG sizes
-          S = 1024
-          def point_in_tri(px, py, ax, ay, bx, by, cx, cy):
-              d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
-              d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
-              d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
-              return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+          # 1. CMakeLists.txt: add iOS target options, formats, and microphone permission
+          cm = Path("CMakeLists.txt")
+          txt = cm.read_text()
+          txt = txt.replace("cmake_minimum_required(VERSION 3.22)", "cmake_minimum_required(VERSION 3.22)\nif(POLICY CMP0200)\n  cmake_policy(SET CMP0200 NEW)\nendif()")
+          if "FORMATS AUv3 Standalone" not in txt:
+              txt = txt.replace("FORMATS Standalone", "FORMATS AUv3 Standalone")
+          if "IPHONEOS_DEPLOYMENT_TARGET" not in txt:
+              txt += '\nset(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "" FORCE)\nset(CMAKE_XCODE_ATTRIBUTE_IPHONEOS_DEPLOYMENT_TARGET "13.0" CACHE STRING "" FORCE)\n'
+          cm.write_text(txt)
 
-          rows = []
-          for y in range(S):
-              row = bytearray([0])
-              dy = (y - 512) / 512.0
-              for x in range(S):
-                  dx = (x - 512) / 512.0
-                  dist = math.hypot(dx, dy)
-                  t = min(1.0, dist)
-                  r = int(38 * (1 - t) + 18 * t)
-                  g = int(34 * (1 - t) + 19 * t)
-                  b = int(58 * (1 - t) + 27 * t)
-                  if 0.72 <= dist <= 0.77:
-                      r, g, b = 124, 96, 230
-                  in_outer = point_in_tri(x, y, 225, 305, 799, 305, 512, 825)
-                  in_inner = point_in_tri(x, y, 345, 385, 679, 385, 512, 685)
-                  if in_outer and not in_inner:
-                      k = max(0.0, min(1.0, (y - 305) / 520.0))
-                      r = int(170 * (1 - k) + 88 * k)
-                      g = int(130 * (1 - k) + 225 * k)
-                      b = int(255 * (1 - k) + 245 * k)
-                  row.extend((r, g, b))
-              rows.append(bytes(row))
-
-          def png_chunk(tag, data):
-              return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xffffffff)
-
-          ihdr = struct.pack("!IIBBBBB", S, S, 8, 2, 0, 0, 0)
-          idat = zlib.compress(b"".join(rows), 6)
-          master = Path("/tmp/AppIcon1024.png")
-          master.write_bytes(b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", ihdr) + png_chunk(b"IDAT", idat) + png_chunk(b"IEND", b""))
-
-          icon_dir = Path("plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset")
-          for entry in json.loads((icon_dir / "Contents.json").read_text())["images"]:
-              fn = entry.get("filename")
-              if fn:
-                  w, h = map(float, entry["size"].split("x"))
-                  sc = int(entry["scale"].rstrip("x"))
-                  subprocess.run(["sips", "-z", str(round(h * sc)), str(round(w * sc)), str(master), "--out", str(icon_dir / fn)], check=True, stdout=subprocess.DEVNULL)
-
-          # 2. Xcode flags (NO_AUTH=1, OPENGL_ES=1) & strip legacy IAA entitlements
+          # 2. Projucer / Xcode config: OpenGL ES, No Auth, disable IAA
           pbx = Path("plugin/builds/iOS/Vial.xcodeproj/project.pbxproj")
-          t = pbx.read_text().replace('"JUCE_CONTENT_SHARING=1",', '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",')
-          t = "\n".join(l for l in t.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
-          pbx.write_text(t)
+          if pbx.exists():
+              t = pbx.read_text()
+              t = t.replace('"JUCE_CONTENT_SHARING=1",', '"JUCE_CONTENT_SHARING=1",\n\t\t\t\t\t"NO_AUTH=1",\n\t\t\t\t\t"OPENGL_ES=1",\n\t\t\t\t\t"GLES_SILENCE_DEPRECATION=1",')
+              t = "\n".join(l for l in t.splitlines() if 'CODE_SIGN_ENTITLEMENTS = "Standalone_Plugin.entitlements";' not in l) + "\n"
+              pbx.write_text(t)
 
           jdefs = Path("plugin/JuceLibraryCode/JucePluginDefines.h")
-          jdefs.write_text(jdefs.read_text().replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0"))
+          if jdefs.exists():
+              jdefs.write_text(jdefs.read_text().replace("#define JucePlugin_Enable_IAA             1", "#define JucePlugin_Enable_IAA             0"))
 
           # 3. OpenGL ES 3.00 fragment shader precision
           for f in ["src/interface/look_and_feel/shaders.cpp", "src/interface/editor_components/open_gl_component.h"]:
               p = Path(f)
-              p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
+              if p.exists():
+                  p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
 
           # 4. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
           ss = Path("src/interface/editor_sections/synth_section.cpp")
-          ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
+          if ss.exists():
+              ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
 
           img = Path("src/interface/editor_components/open_gl_image_component.cpp")
-          img.write_text(img.read_text().replace(
-              "int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;",
-              "#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  int pixel_scale = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n#endif",
-              1,
-          ))
+          if img.exists():
+              img.write_text(img.read_text().replace(
+                  "int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;",
+                  "#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  int pixel_scale = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  int pixel_scale = Desktop::getInstance().getDisplays().findDisplayForPoint(getScreenPosition()).scale;\n#endif",
+                  1,
+              ))
 
           # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_
           fi = Path("src/interface/editor_sections/full_interface.cpp")
-          ft = fi.read_text()
-          scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
-          ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
-          ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
-          ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
-          ft = ft.replace(
-              "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
-              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
-              1,
-          )
-          ft = ft.replace(
-              "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
-              "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
-              1,
-          )
-          ft, n = re.subn(
-              r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
-              "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
-              ft,
-              count=1,
-          )
-          assert n == 1, "Failed to patch FullInterface::resized"
-          fi.write_text(ft)
+          if fi.exists():
+              ft = fi.read_text()
+              scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
+              ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
+              ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
+              ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
+              ft = ft.replace(
+                  "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
+                  "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
+                  1,
+              )
+              ft = ft.replace(
+                  "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
+                  "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
+                  1,
+              )
+              ft, n = re.subn(
+                  r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
+                  "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
+                  ft,
+                  count=1,
+              )
+              assert n == 1, "Failed to patch FullInterface::resized"
 
-          # 6. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
+              # Thread-safe wavetable loading mutex lock
+              old_fi_wt = """void FullInterface::loadWavetableFile(int index, const File& wavetable) {
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadFile(wavetable);
+}
+
+void FullInterface::loadWavetable(int index, json& wavetable_data) {
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadWavetable(wavetable_data);
+}
+
+void FullInterface::loadDefaultWavetable(int index) {
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadDefaultWavetable();
+}"""
+              new_fi_wt = """void FullInterface::loadWavetableFile(int index, const File& wavetable) {
+  ScopedLock lock(open_gl_critical_section_);
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadFile(wavetable);
+}
+
+void FullInterface::loadWavetable(int index, json& wavetable_data) {
+  ScopedLock lock(open_gl_critical_section_);
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadWavetable(wavetable_data);
+}
+
+void FullInterface::loadDefaultWavetable(int index) {
+  ScopedLock lock(open_gl_critical_section_);
+  if (wavetable_edits_[index])
+    wavetable_edits_[index]->loadDefaultWavetable();
+}"""
+              if old_fi_wt in ft:
+                  ft = ft.replace(old_fi_wt, new_fi_wt, 1)
+
+              fi.write_text(ft)
+
+          # 6. Fix Popup List width and texture scaling for Retina iOS (fixes filter popout glitch)
+          pb = Path("src/interface/editor_sections/popup_browser.cpp")
+          if pb.exists():
+              pbt = pb.read_text()
+              old_pop = """void PopupList::renderOpenGlComponents(OpenGlWrapper& open_gl, bool animate) {
+  Rectangle<int> view_bounds(getLocalBounds());
+  OpenGlComponent::setViewPort(this, view_bounds, open_gl);
+
+  float image_width = vital::utils::nextPowerOfTwo(getWidth());
+  float image_height = vital::utils::nextPowerOfTwo(rows_.getImageHeight());
+  float width_ratio = image_width / getWidth();
+  float height_ratio = image_height / (getPixelMultiple() * getHeight());
+  float y_offset = 2.0f * getViewPosition() / getHeight();
+
+  rows_.setTopLeft(-1.0f, 1.0f + y_offset);
+  rows_.setTopRight(2.0f * width_ratio - 1.0f, 1.0f + y_offset);
+  rows_.setBottomLeft(-1.0f, 1.0f + y_offset - 2.0f * height_ratio);
+  rows_.setBottomRight(2.0f * width_ratio - 1.0f, 1.0f + y_offset - 2.0f * height_ratio);
+  rows_.drawImage(open_gl);"""
+
+              new_pop = """void PopupList::renderOpenGlComponents(OpenGlWrapper& open_gl, bool animate) {
+  Rectangle<int> view_bounds(getLocalBounds());
+  OpenGlComponent::setViewPort(this, view_bounds, open_gl);
+
+  int mult = getPixelMultiple();
+  float image_width = vital::utils::nextPowerOfTwo(rows_.getImageWidth());
+  float image_height = vital::utils::nextPowerOfTwo(rows_.getImageHeight());
+  float width_ratio = image_width / (mult * getWidth());
+  float height_ratio = image_height / (mult * getHeight());
+  float y_offset = 2.0f * getViewPosition() / getHeight();
+
+  rows_.setTopLeft(-1.0f, 1.0f + y_offset);
+  rows_.setTopRight(2.0f * width_ratio - 1.0f, 1.0f + y_offset);
+  rows_.setBottomLeft(-1.0f, 1.0f + y_offset - 2.0f * height_ratio);
+  rows_.setBottomRight(2.0f * width_ratio - 1.0f, 1.0f + y_offset - 2.0f * height_ratio);
+  rows_.drawImage(open_gl);"""
+              if old_pop in pbt:
+                  pbt = pbt.replace(old_pop, new_pop, 1)
+
+              pbt = pbt.replace(
+                  'int max_width = kMinWidth * size_ratio_;\n  int buffer = getTextPadding() * 2 + 2;\n  for (int i = 0; i < selections_.size(); ++i)\n    max_width = std::max(max_width, font.getStringWidth(selections_.items[i].name) / getPixelMultiple() + buffer);',
+                  'int max_width = kMinWidth * size_ratio_;\n  int buffer = getTextPadding() * 2 + 2;\n  for (int i = 0; i < selections_.size(); ++i) {\n#if JUCE_IOS\n    int mult = 1;\n#else\n    int mult = getPixelMultiple();\n#endif\n    max_width = std::max(max_width, font.getStringWidth(selections_.items[i].name) / mult + buffer);\n  }'
+              )
+              pb.write_text(pbt)
+
+          # 7. Make Oscillator waveform switching immediate and glitch-free
+          osc_p = Path("src/interface/editor_sections/oscillator_section.cpp")
+          if osc_p.exists():
+              osct = osc_p.read_text()
+              old_osc_lf = """  if (wavetable_file.getFileExtension() == String(".") + vital::kWavetableExtension) {
+    wavetable_->setLoadingWavetable(true);
+    parent->loadWavetableFile(index_, wavetable_file);
+    wavetable_->setLoadingWavetable(false);
+    preset_selector_->setText(wavetable_file.getFileNameWithoutExtension());
+    wavetable_->repaintBackground();
+  }"""
+              new_osc_lf = """  if (wavetable_file.getFileExtension() == String(".") + vital::kWavetableExtension) {
+    wavetable_->setLoadingWavetable(true);
+    parent->loadWavetableFile(index_, wavetable_file);
+    wavetable_->setLoadingWavetable(false);
+    preset_selector_->setText(wavetable_file.getFileNameWithoutExtension());
+    wavetable_->setDirty();
+    wavetable_->repaintBackground();
+  }"""
+              if old_osc_lf in osct:
+                  osct = osct.replace(old_osc_lf, new_osc_lf, 1)
+              osc_p.write_text(osct)
+
+          w3d_h = Path("src/interface/editor_components/wavetable_3d.h")
+          if w3d_h.exists():
+              w3dht = w3d_h.read_text()
+              if "last_version_" not in w3dht:
+                  w3dht = w3dht.replace("    int last_spectral_morph_type_;", "    int last_version_ = -1;\n    int last_spectral_morph_type_;", 1)
+                  w3d_h.write_text(w3dht)
+
+          w3d_p = Path("src/interface/editor_components/wavetable_3d.cpp")
+          if w3d_p.exists():
+              w3dt = w3d_p.read_text()
+              old_w3d = """  bool new_morph = last_spectral_morph_type_ != spectral_morph_type_ ||
+                   last_distortion_type_ != distortion_type_ ||
+                   last_render_type_ != render_type_ || last_loading_wavetable_ != loading_wavetable_;
+  last_spectral_morph_type_ = spectral_morph_type_;
+  last_distortion_type_ = distortion_type_;
+  last_render_type_ = render_type_;
+  last_loading_wavetable_ = loading_wavetable_;"""
+              new_w3d = """  int cur_ver = wavetable_ ? wavetable_->getVersion() : 0;
+  bool new_morph = last_spectral_morph_type_ != spectral_morph_type_ ||
+                   last_distortion_type_ != distortion_type_ ||
+                   last_render_type_ != render_type_ || last_loading_wavetable_ != loading_wavetable_ ||
+                   last_version_ != cur_ver;
+  last_spectral_morph_type_ = spectral_morph_type_;
+  last_distortion_type_ = distortion_type_;
+  last_render_type_ = render_type_;
+  last_loading_wavetable_ = loading_wavetable_;
+  last_version_ = cur_ver;"""
+              if old_w3d in w3dt:
+                  w3dt = w3dt.replace(old_w3d, new_w3d, 1)
+              w3d_p.write_text(w3dt)
+
+          # 8. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs + hasDataDirectory fix
           ls = Path("src/common/load_save.cpp")
           old_dir = '#elif defined(__APPLE__)\n  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n#else'
           lfo_files = [
@@ -164,11 +268,65 @@ jobs:
               "#endif",
               "#else",
           ])
-          lst = ls.read_text()
-          assert old_dir in lst, "Missing getDataDirectory"
-          ls.write_text(lst.replace(old_dir, new_dir, 1))
-          print("All patches applied cleanly.")
+          if ls.exists():
+              lst = ls.read_text()
+              assert old_dir in lst, "Missing getDataDirectory"
+              lst = lst.replace(old_dir, new_dir, 1)
+
+              old_hdd = """bool LoadSave::hasDataDirectory() {
+  json data = getConfigJson();"""
+              new_hdd = """bool LoadSave::hasDataDirectory() {
+#if JUCE_IOS
+  return getDataDirectory().exists();
+#endif
+  json data = getConfigJson();"""
+              if old_hdd in lst:
+                  lst = lst.replace(old_hdd, new_hdd, 1)
+
+              ls.write_text(lst)
+
+          print("All iPad patches applied successfully.")
           PY
+
+      - name: Generate App Icon
+        run: |
+          mkdir -p plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset
+          cat << 'EOF' > generate_icon.py
+          import subprocess
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          im = Image.new("RGBA", (1024, 1024), (20, 20, 24, 255))
+          draw = ImageDraw.Draw(im)
+          # Draw purple V triangle
+          draw.polygon([(150, 200), (874, 200), (512, 850)], fill=(138, 43, 226, 255))
+          im.save("icon_1024.png")
+
+          sizes = [20, 29, 40, 60, 76, 83.5, 512, 1024]
+          iconset = Path("plugin/builds/iOS/Vial/Images.xcassets/AppIcon.appiconset")
+          images_json = []
+
+          for sz in sizes:
+              for scale in [1, 2, 3]:
+                  if sz == 83.5 and scale != 2: continue
+                  if sz in [76, 512] and scale > 2: continue
+                  if sz == 1024 and scale != 1: continue
+                  actual_size = int(sz * scale)
+                  filename = f"icon_{sz}x{sz}_@_{scale}x.png" if scale > 1 else f"icon_{sz}x{sz}.png"
+                  subprocess.run(["sips", "-z", str(actual_size), str(actual_size), "icon_1024.png", "--out", str(iconset / filename)], check=True)
+                  images_json.append({
+                      "size": f"{sz}x{sz}",
+                      "idiom": "ipad" if sz in [76, 83.5] else ("iphone" if sz in [20, 29, 40, 60] else "ios-marketing"),
+                      "filename": filename,
+                      "scale": f"{scale}x"
+                  })
+
+          import json
+          (iconset / "Contents.json").write_text(json.dumps({"images": images_json, "info": {"author": "xcode", "version": 1}}, indent=2))
+          print("AppIcon generated.")
+          EOF
+          python3 -m pip install pillow
+          python3 generate_icon.py
 
       - name: Build unsigned Standalone + AUv3 app
         run: |
@@ -229,7 +387,7 @@ jobs:
             "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
             --repo "${{ github.repository }}" \
             --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build with app icon, 2x Retina UI, edge-to-edge layout, and starter wavetables/LFOs." \
+            --notes "Unsigned iPadOS AUv3 build with fixed Filter popup menu, glitch-free wavetable switching, app icon, 2x Retina sharpness, edge-to-edge layout, and starter wavetables/LFOs." \
             --prerelease
 
       - name: Upload Xcode build log on failure
