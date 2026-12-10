@@ -98,33 +98,40 @@ jobs:
               1,
           ))
 
-          # 5. Edge-to-edge full-screen iPad layout + 2x Retina background_image_
+          # 5. Edge-to-edge iPad layout + true 2x Retina background (crisp labels).
+          #    pixel_multiple_ stays 1: forcing it to 2 drew Effects, Preset Browser and 3D wavetable at double size.
           fi = Path("src/interface/editor_sections/full_interface.cpp")
           ft = fi.read_text()
-          scale_line = "  g.addTransform(AffineTransform::scale(std::max(1.0f, pixel_multiple_ / display_scale_)));\n"
-          ft = ft.replace("  Graphics g(background_image_);\n  paintChildBackground(g, child);", "  Graphics g(background_image_);\n" + scale_line + "  paintChildBackground(g, child);", 1)
-          ft = ft.replace("  Graphics g(background_image_);\n  int padding = findValue(Skin::kPadding);", "  Graphics g(background_image_);\n" + scale_line + "  int padding = findValue(Skin::kPadding);", 1)
-          ft = ft.replace("  Graphics g(background_image_);\n  paintOpenGlBackground(g, component);", "  Graphics g(background_image_);\n" + scale_line + "  paintOpenGlBackground(g, component);", 1)
-          ft = ft.replace(
-              "  int width = std::ceil(display_scale_ * getWidth());\n  int height = std::ceil(display_scale_ * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);",
-              "  float bg_scale = std::max(display_scale_, static_cast<float>(pixel_multiple_));\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\n  if (width < vital::kMinWindowWidth || height < vital::kMinWindowHeight)\n    return;\n\n  ScopedLock open_gl_lock(open_gl_critical_section_);\n  background_.lock();\n  background_image_ = Image(Image::RGB, width, height, true);\n  Graphics g(background_image_);\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
-              1,
-          )
-          ft = ft.replace(
-              "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);",
-              "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, std::round(pd ? pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif",
-              1,
-          )
+
+          ft, n = re.subn(
+              r"int width = std::ceil\(display_scale_ \* getWidth\(\)\);\s*int height = std::ceil\(display_scale_ \* getHeight\(\)\);(\s*if \(width < vital::kMinWindowWidth[\s\S]*?Graphics g\(background_image_\);)",
+              r"#if JUCE_IOS\n  const auto* bg_pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  float bg_scale = std::max(display_scale_, bg_pd ? (float)bg_pd->scale : 2.0f);\n#else\n  float bg_scale = display_scale_;\n#endif\n  int width = std::ceil(bg_scale * getWidth());\n  int height = std::ceil(bg_scale * getHeight());\1\n  g.addTransform(AffineTransform::scale(bg_scale / display_scale_));",
+              ft, count=1)
+          assert n == 1, "Failed to patch FullInterface::redoBackground"
+
           ft, n = re.subn(
               r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
               "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
-              ft,
-              count=1,
-          )
+              ft, count=1)
           assert n == 1, "Failed to patch FullInterface::resized"
+
+          pattern = re.compile(r"(\n  background_\.lock\(\);\n  Graphics g\(background_image_\);)")
+          out, pos, patched = [], 0, 0
+          for m in pattern.finditer(ft):
+              start = ft.rfind("\nvoid FullInterface::", 0, m.start())
+              header = ft[start:ft.find("{", start) + 1]
+              if "redoBackground" in header:
+                  continue
+              out += [ft[pos:m.start()], "\n#if JUCE_IOS\n  redoBackground();\n  return;\n#endif"]
+              pos = m.start()
+              patched += 1
+          out.append(ft[pos:])
+          ft = "".join(out)
+          assert patched == 3, f"Expected 3 partial repaints, patched {patched}"
+          print(f"Patched {patched} partial background repaints + 2x background")
           fi.write_text(ft)
 
-          # 6. iOS Documents/Vial + starter Sine/Triangle/Saw/Square/Pulse Wavetables & LFOs
+          # 6. iOS Documents/Vial + starter LFOs (removes only the 6 broken starter wavetables; your own files are never touched)
           ls = Path("src/common/load_save.cpp")
           old_dir = '#elif defined(__APPLE__)\n  File home_directory = File::getSpecialLocation(File::userHomeDirectory);\n  File directory = home_directory.getChildFile("Music").getChildFile("Vial");\n#else'
           lfo_files = [
@@ -135,26 +142,21 @@ jobs:
               ("5 Square.vitallfo", '{"name":"Square","num_points":5,"points":[0.0,1.0,0.0,0.0,0.5,0.0,0.5,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
               ("6 Linear.vitallfo", '{"name":"Linear","num_points":2,"points":[0.0,1.0,1.0,0.0],"powers":[0.0,0.0],"smooth":false}'),
           ]
-          wt_files = [
-              ("1 Init Saw.vitaltable", '{"name":"Init Saw","num_points":3,"points":[0.0,0.0,1.0,1.0,1.0,0.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
-              ("2 Sine.vitaltable", '{"name":"Sine","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":true}'),
-              ("3 Triangle.vitaltable", '{"name":"Triangle","num_points":3,"points":[0.0,1.0,0.5,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
-              ("4 Square.vitaltable", '{"name":"Square","num_points":5,"points":[0.0,1.0,0.0,0.0,0.5,0.0,0.5,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
-              ("5 Pulse 25.vitaltable", '{"name":"Pulse 25","num_points":5,"points":[0.0,1.0,0.0,0.0,0.25,0.0,0.25,1.0,1.0,1.0],"powers":[0.0,0.0,0.0,0.0,0.0],"smooth":false}'),
-              ("6 Saw Up.vitaltable", '{"name":"Saw Up","num_points":3,"points":[0.0,1.0,1.0,0.0,1.0,1.0],"powers":[0.0,0.0,0.0],"smooth":false}'),
-          ]
           def esc(s): return s.replace('"', '\\"')
           seed_lines = [f'    lfo_dir.getChildFile("{n}").replaceWithText("{esc(c)}");' for n, c in lfo_files]
-          seed_lines += [f'    wt_dir.getChildFile("{n}").replaceWithText("{esc(c)}");' for n, c in wt_files]
           new_dir = "\n".join([
               "#elif defined(__APPLE__)",
               "#if JUCE_IOS",
               '  File directory = File::getSpecialLocation(File::userDocumentsDirectory).getChildFile("Vial");',
               '  File factory_dir = directory.getChildFile("Factory");',
-              "  if (!factory_dir.exists()) {",
-              '    File wt_dir = factory_dir.getChildFile("Wavetables");',
-              '    File lfo_dir = factory_dir.getChildFile("LFOs");',
-              "    wt_dir.createDirectory();",
+              '  factory_dir.getChildFile("Wavetables").getChildFile("1 Init Saw.vitaltable").deleteFile();',
+              '  factory_dir.getChildFile("Wavetables").getChildFile("2 Sine.vitaltable").deleteFile();',
+              '  factory_dir.getChildFile("Wavetables").getChildFile("3 Triangle.vitaltable").deleteFile();',
+              '  factory_dir.getChildFile("Wavetables").getChildFile("4 Square.vitaltable").deleteFile();',
+              '  factory_dir.getChildFile("Wavetables").getChildFile("5 Pulse 25.vitaltable").deleteFile();',
+              '  factory_dir.getChildFile("Wavetables").getChildFile("6 Saw Up.vitaltable").deleteFile();',
+              '  File lfo_dir = factory_dir.getChildFile("LFOs");',
+              "  if (!lfo_dir.exists()) {",
               "    lfo_dir.createDirectory();",
               *seed_lines,
               "  }",
@@ -229,7 +231,7 @@ jobs:
             "Vial-iPad-AUv3-run${{ github.run_number }}.ipa" \
             --repo "${{ github.repository }}" \
             --title "Vital (Vial) AUv3 for iPad - run ${{ github.run_number }}" \
-            --notes "Unsigned iPadOS AUv3 build with app icon, 2x Retina UI, edge-to-edge layout, and starter wavetables/LFOs." \
+            --notes "Unsigned iPadOS AUv3 build with app icon, 2x Retina UI, edge-to-edge layout, and starter LFOs." \
             --prerelease
 
       - name: Upload Xcode build log on failure
