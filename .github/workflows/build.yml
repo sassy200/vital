@@ -138,7 +138,7 @@ jobs:
               "    FullInterface* self = this;\n"
               "    MessageManager::callAsync([safe, self] {\n"
               "      ios_pending_background_redo.erase(self);\n"
-              "      if (safe != nullptr)\n        safe->redoBackground();\n"
+              "      if (safe != nullptr)\n        self->redoBackground();\n"
               "    });\n  }\n  return;\n#endif"
           )
           pattern = re.compile(r"(\n  background_\.lock\(\);\n  Graphics g\(background_image_\);)")
