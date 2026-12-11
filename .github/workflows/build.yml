@@ -98,8 +98,8 @@ jobs:
               1,
           ))
 
-          # 5. Edge-to-edge iPad layout + true 2x Retina background (crisp labels).
-          #    pixel_multiple_ stays 1: forcing it to 2 drew Effects, Preset Browser and 3D wavetable at double size.
+          # 5. Edge-to-edge iPad layout (standalone; AUv3 letterboxes) + true 2x Retina background (crisp labels).
+          #    pixel_multiple_ = device scale so popups, effects and preset list are crisp too.
           fi = Path("src/interface/editor_sections/full_interface.cpp")
           ft = fi.read_text()
 
@@ -109,12 +109,38 @@ jobs:
               ft, count=1)
           assert n == 1, "Failed to patch FullInterface::redoBackground"
 
+          old = "  display_scale_ = getDisplayScale();\n  pixel_multiple_ = std::max<int>(1, display_scale_);"
+          assert old in ft, "Failed to patch pixel_multiple_"
+          ft = ft.replace(old, "  display_scale_ = getDisplayScale();\n#if JUCE_IOS\n  const auto* pm_pd = Desktop::getInstance().getDisplays().getPrimaryDisplay();\n  pixel_multiple_ = std::max<int>(1, (int)std::round(pm_pd ? pm_pd->scale : 2.0f));\n#else\n  pixel_multiple_ = std::max<int>(1, display_scale_);\n#endif", 1)
+          # Standalone iPad fills the screen; inside a host (Logic, AUM...) keep Vital's
+          # exact proportions so the UI never gets squashed when the host resizes it.
+          def _layout(m):
+              return ("float ratio = width_ratio * display_scale_;\n"
+                      "  float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n"
+                      "#if JUCE_IOS\n"
+                      "  if (JUCEApplicationBase::isStandaloneApp())\n"
+                      "    ratio = std::min(width_ratio, height_ratio) * display_scale_;\n"
+                      "  else\n"
+                      "#endif\n"
+                      "  {\n  " + m.group(1) + "\n  }")
           ft, n = re.subn(
-              r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\}",
-              "float height_ratio = getHeight() / (1.0f * vital::kDefaultWindowHeight);\n  float ratio = std::min(width_ratio, height_ratio) * display_scale_;",
-              ft, count=1)
+              r"float ratio = width_ratio \* display_scale_;\s*float height_ratio = getHeight\(\) / \(1\.0f \* vital::kDefaultWindowHeight\);\s*(if \(width_ratio >[\s\S]*?top = \(getHeight\(\) - height\) / 2;\s*\})",
+              _layout,
+              ft,
+              count=1,
+          )
           assert n == 1, "Failed to patch FullInterface::resized"
 
+          IOS_DEFERRED_REDO = (
+              "\n#if JUCE_IOS\n"
+              "  if (ios_pending_background_redo.insert(this).second) {\n"
+              "    Component::SafePointer<FullInterface> safe(this);\n"
+              "    FullInterface* self = this;\n"
+              "    MessageManager::callAsync([safe, self] {\n"
+              "      ios_pending_background_redo.erase(self);\n"
+              "      if (safe != nullptr)\n        safe->redoBackground();\n"
+              "    });\n  }\n  return;\n#endif"
+          )
           pattern = re.compile(r"(\n  background_\.lock\(\);\n  Graphics g\(background_image_\);)")
           out, pos, patched = [], 0, 0
           for m in pattern.finditer(ft):
@@ -122,11 +148,21 @@ jobs:
               header = ft[start:ft.find("{", start) + 1]
               if "redoBackground" in header:
                   continue
-              out += [ft[pos:m.start()], "\n#if JUCE_IOS\n  redoBackground();\n  return;\n#endif"]
+              out += [ft[pos:m.start()], IOS_DEFERRED_REDO]
               pos = m.start()
               patched += 1
           out.append(ft[pos:])
           ft = "".join(out)
+          # Redraw runs after the caller has released its own section lock. Redrawing
+          # immediately took the interface lock while Effects held its lock, which
+          # deadlocked against the render thread and froze the app and the host DAW.
+          helper = (
+              "\n#if JUCE_IOS\n#include <set>\n"
+              "static std::set<FullInterface*> ios_pending_background_redo;\n"
+              "#endif\n"
+          )
+          first_def = ft.index("\nFullInterface::FullInterface(")
+          ft = ft[:first_def] + helper + ft[first_def:]
           assert patched == 3, f"Expected 3 partial repaints, patched {patched}"
           print(f"Patched {patched} partial background repaints + 2x background")
           fi.write_text(ft)
@@ -169,6 +205,42 @@ jobs:
           lst = ls.read_text()
           assert old_dir in lst, "Missing getDataDirectory"
           ls.write_text(lst.replace(old_dir, new_dir, 1))
+          # 7. AUv3: keep each OpenGL image so it can be re-uploaded when the host
+          #    closes and reopens the plugin window (fixes black boxes in Logic).
+          gi = Path("src/interface/editor_components/open_gl_image.cpp")
+          gt = gi.read_text()
+          helpers = (
+              "#if JUCE_IOS\n#include <map>\n#include <mutex>\n"
+              "namespace {\n"
+              "  std::mutex ios_image_mutex;\n"
+              "  std::map<const OpenGlImage*, Image> ios_last_images;\n"
+              "  void iosRememberImage(const OpenGlImage* owner, const Image& image) {\n"
+              "    std::lock_guard<std::mutex> lock(ios_image_mutex);\n"
+              "    ios_last_images[owner] = image;\n  }\n"
+              "  Image* iosRememberedImage(const OpenGlImage* owner) {\n"
+              "    std::lock_guard<std::mutex> lock(ios_image_mutex);\n"
+              "    auto found = ios_last_images.find(owner);\n"
+              "    if (found == ios_last_images.end() || !found->second.isValid())\n      return nullptr;\n"
+              "    return &found->second;\n  }\n"
+              "  void iosForgetImage(const OpenGlImage* owner) {\n"
+              "    std::lock_guard<std::mutex> lock(ios_image_mutex);\n"
+              "    ios_last_images.erase(owner);\n  }\n"
+              "}\n#endif\n\n"
+          )
+          ctor = "OpenGlImage::OpenGlImage()"
+          assert ctor in gt, "open_gl_image.cpp: constructor not found"
+          gt = gt.replace(ctor, helpers + ctor, 1)
+          old_dtor = "OpenGlImage::~OpenGlImage() { }"
+          assert old_dtor in gt, "open_gl_image.cpp: destructor not found"
+          gt = gt.replace(old_dtor, "OpenGlImage::~OpenGlImage() {\n#if JUCE_IOS\n  iosForgetImage(this);\n#endif\n}", 1)
+          old_up = "    texture_.loadImage(*image_);\n    image_ = nullptr;"
+          assert old_up in gt, "open_gl_image.cpp: upload not found"
+          gt = gt.replace(old_up, "    texture_.loadImage(*image_);\n#if JUCE_IOS\n    iosRememberImage(this, *image_);\n#endif\n    image_ = nullptr;", 1)
+          old_rel = "void OpenGlImage::destroy(OpenGlWrapper& open_gl) {\n  texture_.release();\n"
+          assert old_rel in gt, "open_gl_image.cpp: destroy not found"
+          gt = gt.replace(old_rel, old_rel + "#if JUCE_IOS\n  mutex_.lock();\n  if (image_ == nullptr)\n    image_ = iosRememberedImage(this);\n  mutex_.unlock();\n#endif\n", 1)
+          gi.write_text(gt)
+
           print("All patches applied cleanly.")
           PY
 
