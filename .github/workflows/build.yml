@@ -87,6 +87,15 @@ jobs:
               p = Path(f)
               p.write_text(p.read_text().replace('"#version 300 es\\n") + "out mediump vec4 fragColor;\\n"', '"#version 300 es\\nprecision mediump float;\\n") + "out mediump vec4 fragColor;\\n"'))
 
+          # 3b. Flanger / Comb filter crash: the comb response shader has
+          #     `mediump filter_input = ...` (a precision word with no type). Desktop
+          #     GL ignores it, but iPad's OpenGL ES refuses to compile the shader and
+          #     the app crashes using it. Drop the stray precision word.
+          sh = Path("src/interface/look_and_feel/shaders.cpp")
+          st, n = re.subn(r'" (LOWP|MEDIUMP|HIGHP) " ([a-z_][a-z_0-9]*) =', r'" " \2 =', sh.read_text())
+          sh.write_text(st)
+          print(f"Fixed {n} shader precision typo(s)")
+
           # 4. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
           ss = Path("src/interface/editor_sections/synth_section.cpp")
           ss.write_text(ss.read_text().replace("float SynthSection::getDisplayScale() const {", "float SynthSection::getDisplayScale() const {\n#if JUCE_IOS\n  return 1.0f;\n#endif", 1))
@@ -157,12 +166,37 @@ jobs:
           # immediately took the interface lock while Effects held its lock, which
           # deadlocked against the render thread and froze the app and the host DAW.
           helper = (
-              "\n#if JUCE_IOS\n#include <set>\n"
+              "\n#if JUCE_IOS\n#include <set>\n#include <map>\n"
               "static std::set<FullInterface*> ios_pending_background_redo;\n"
+              "static std::map<FullInterface*, int> ios_layout_generation;\n"
+              "static bool ios_running_deferred_layout = false;\n"
               "#endif\n"
           )
           first_def = ft.index("\nFullInterface::FullInterface(")
           ft = ft[:first_def] + helper + ft[first_def:]
+
+          # In a host (Logic etc.) the panel is resized every frame while it animates.
+          # Re-laying out and repainting the 2x background each frame lags and wobbles,
+          # so wait until the size settles, then lay out once.
+          old_resized = "void FullInterface::resized() {\n  checkShouldReposition(false);"
+          assert old_resized in ft, "Failed to find FullInterface::resized"
+          ft = ft.replace(old_resized, (
+              "void FullInterface::resized() {\n"
+              "#if JUCE_IOS\n"
+              "  if (!JUCEApplicationBase::isStandaloneApp() && !ios_running_deferred_layout && resized_width_ > 0) {\n"
+              "    int generation = ++ios_layout_generation[this];\n"
+              "    Component::SafePointer<FullInterface> safe(this);\n"
+              "    FullInterface* self = this;\n"
+              "    Timer::callAfterDelay(150, [safe, self, generation] {\n"
+              "      if (safe == nullptr || ios_layout_generation[self] != generation)\n        return;\n"
+              "      ios_running_deferred_layout = true;\n"
+              "      self->resized();\n"
+              "      ios_running_deferred_layout = false;\n"
+              "    });\n"
+              "    return;\n"
+              "  }\n"
+              "#endif\n"
+              "  checkShouldReposition(false);"), 1)
           assert patched == 3, f"Expected 3 partial repaints, patched {patched}"
           print(f"Patched {patched} partial background repaints + 2x background")
           fi.write_text(ft)
@@ -241,6 +275,65 @@ jobs:
           gt = gt.replace(old_rel, old_rel + "#if JUCE_IOS\n  mutex_.lock();\n  if (image_ == nullptr)\n    image_ = iosRememberedImage(this);\n  mutex_.unlock();\n#endif\n", 1)
           gi.write_text(gt)
 
+          # 8. Background stays pinned top-left at its real size while a host animates
+          #    the panel (instead of stretching), and uncovered areas are cleared.
+          bgp = Path("src/interface/editor_components/open_gl_background.cpp")
+          bt = bgp.read_text()
+          inc = '#include "shaders.h"\n'
+          assert inc in bt, "open_gl_background.cpp: include not found"
+          bt = bt.replace(inc, inc + "\n#if JUCE_IOS\n#include <map>\nstatic std::map<const OpenGlBackground*, std::pair<int, int>> ios_background_base;\n#endif\n", 1)
+          head = "void OpenGlBackground::render(OpenGlWrapper& open_gl) {\n"
+          assert head in bt, "open_gl_background.cpp: render not found"
+          bt = bt.replace(head, head + "#if JUCE_IOS\n  GLint ios_viewport[4] = { 0, 0, 0, 0 };\n  glGetIntegerv(GL_VIEWPORT, ios_viewport);\n#endif\n", 1)
+          load = "    vertices_[5] = vertices_[9] = height_end;\n"
+          assert load in bt, "open_gl_background.cpp: vertex update not found"
+          bt = bt.replace(load, load + "#if JUCE_IOS\n    ios_background_base[this] = { (int)ios_viewport[2], (int)ios_viewport[3] };\n#endif\n", 1)
+          dis = "  glDisable(GL_BLEND);\n  glDisable(GL_SCISSOR_TEST);\n"
+          assert dis in bt, "open_gl_background.cpp: render state not found"
+          bt = bt.replace(dis, dis + (
+              "#if JUCE_IOS\n"
+              "  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);\n"
+              "  glClear(GL_COLOR_BUFFER_BIT);\n"
+              "  auto ios_base = ios_background_base.find(this);\n"
+              "  if (ios_base != ios_background_base.end() && background_.getWidth() > 0 &&\n"
+              "      background_image_.getWidth() > 0 && background_image_.getHeight() > 0 &&\n"
+              "      ios_viewport[2] > 0 && ios_viewport[3] > 0 &&\n"
+              "      ios_base->second.first > 0 && ios_base->second.second > 0) {\n"
+              "    float x_scale = (1.0f * ios_base->second.first) / ios_viewport[2];\n"
+              "    float y_scale = (1.0f * ios_base->second.second) / ios_viewport[3];\n"
+              "    float width_end = -1.0f + 2.0f * x_scale * background_.getWidth() / background_image_.getWidth();\n"
+              "    float height_end = 1.0f - 2.0f * y_scale * background_.getHeight() / background_image_.getHeight();\n"
+              "    if (width_end != vertices_[8] || height_end != vertices_[5]) {\n"
+              "      vertices_[8] = vertices_[12] = width_end;\n"
+              "      vertices_[5] = vertices_[9] = height_end;\n"
+              "      open_gl.context.extensions.glBindBuffer(GL_ARRAY_BUFFER, vertex_buffer_);\n"
+              "      open_gl.context.extensions.glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(16 * sizeof(float)),\n"
+              "                                              vertices_, GL_STATIC_DRAW);\n"
+              "    }\n"
+              "  }\n"
+              "#endif\n"), 1)
+          bgp.write_text(bt)
+
+          # 9. Flanger + Comb filter crash: one shader line puts a precision word in front
+          #    of an existing variable. Desktop GL ignores it; iPad's GLES rejects the
+          #    shader, the program is null and the app crashes when it's shown.
+          sh = Path("src/interface/look_and_feel/shaders.cpp")
+          st = sh.read_text()
+          bad = '"    " MEDIUMP " filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);'
+          assert bad in st, "shaders.cpp: comb shader line not found"
+          st = st.replace(bad, '"    filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);', 1)
+          sh.write_text(st)
+
+          # 9. Comb/Flanger response shader: one line had a precision qualifier with no type
+          #    ("mediump filter_input = ..."). Desktop hides it (empty qualifier), iOS GLES
+          #    refuses to compile it, which crashed Flanger and the Filter's Comb model.
+          sh = Path("src/interface/look_and_feel/shaders.cpp")
+          st = sh.read_text()
+          bad = '"    " MEDIUMP " filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);'
+          assert st.count(bad) == 1, "shaders.cpp: comb shader line not found exactly once"
+          st = st.replace(bad, '"    filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);', 1)
+          sh.write_text(st)
+
           print("All patches applied cleanly.")
           PY
 
@@ -283,6 +376,59 @@ jobs:
           for KEY in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
             /usr/libexec/PlistBuddy -c "Delete :$KEY" "$APP_PATH/Info.plist" >/dev/null 2>&1 || true
             /usr/libexec/PlistBuddy -c "Add :$KEY bool true" "$APP_PATH/Info.plist"
+          done
+          PL="$APP_PATH/Info.plist"
+          PB=/usr/libexec/PlistBuddy
+          $PB -c "Delete :UTExportedTypeDeclarations" "$PL" >/dev/null 2>&1 || true
+          $PB -c "Delete :CFBundleDocumentTypes" "$PL" >/dev/null 2>&1 || true
+          $PB -c "Add :UTExportedTypeDeclarations array" "$PL"
+          $PB -c "Add :CFBundleDocumentTypes array" "$PL"
+          i=0
+          for PAIR in "vital:Vital Preset" "vitalbank:Vital Bank" "vitaltable:Vital Wavetable" "vitalskin:Vital Skin" "vitallfo:Vital LFO"; do
+            EXT="${PAIR%%:*}"; DESC="${PAIR#*:}"; UTI="com.vial.$EXT"
+            $PB -c "Add :UTExportedTypeDeclarations:$i dict" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeIdentifier string $UTI" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeDescription string $DESC" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeConformsTo array" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeConformsTo:0 string public.data" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification dict" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification:public.filename-extension array" "$PL"
+            $PB -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification:public.filename-extension:0 string $EXT" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i dict" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i:CFBundleTypeName string $DESC" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i:CFBundleTypeRole string Viewer" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i:LSHandlerRank string Owner" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i:LSItemContentTypes array" "$PL"
+            $PB -c "Add :CFBundleDocumentTypes:$i:LSItemContentTypes:0 string $UTI" "$PL"
+            i=$((i+1))
+          done
+          PLIST="$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :UTExportedTypeDeclarations" "$PLIST" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Delete :CFBundleDocumentTypes" "$PLIST" >/dev/null 2>&1 || true
+          /usr/libexec/PlistBuddy -c "Add :UTExportedTypeDeclarations array" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDocumentTypes array" "$PLIST"
+          i=0
+          for EXT in vital vitalbank vitalskin vitaltable vitallfo; do
+            UTI="com.vial.$EXT"
+            /usr/libexec/PlistBuddy \
+              -c "Add :UTExportedTypeDeclarations:$i dict" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeIdentifier string $UTI" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeDescription string Vial .$EXT file" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeConformsTo array" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeConformsTo:0 string public.data" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification dict" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification:public.filename-extension array" \
+              -c "Add :UTExportedTypeDeclarations:$i:UTTypeTagSpecification:public.filename-extension:0 string $EXT" \
+              "$PLIST"
+            /usr/libexec/PlistBuddy \
+              -c "Add :CFBundleDocumentTypes:$i dict" \
+              -c "Add :CFBundleDocumentTypes:$i:CFBundleTypeName string Vial .$EXT file" \
+              -c "Add :CFBundleDocumentTypes:$i:CFBundleTypeRole string Editor" \
+              -c "Add :CFBundleDocumentTypes:$i:LSHandlerRank string Owner" \
+              -c "Add :CFBundleDocumentTypes:$i:LSItemContentTypes array" \
+              -c "Add :CFBundleDocumentTypes:$i:LSItemContentTypes:0 string $UTI" \
+              "$PLIST"
+            i=$((i+1))
           done
           mkdir -p dist/Payload
           ditto "$APP_PATH" dist/Payload/Vial.app
