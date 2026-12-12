@@ -94,6 +94,7 @@ jobs:
           sh = Path("src/interface/look_and_feel/shaders.cpp")
           st, n = re.subn(r'" (LOWP|MEDIUMP|HIGHP) " ([a-z_][a-z_0-9]*) =', r'" " \2 =', sh.read_text())
           sh.write_text(st)
+          assert n == 1, f"Expected exactly 1 shader precision typo, fixed {n}"
           print(f"Fixed {n} shader precision typo(s)")
 
           # 4. 1:1 iOS touch/layout + full 2x Retina rendering for all UI & image layers
@@ -225,6 +226,11 @@ jobs:
               '  factory_dir.getChildFile("Wavetables").getChildFile("4 Square.vitaltable").deleteFile();',
               '  factory_dir.getChildFile("Wavetables").getChildFile("5 Pulse 25.vitaltable").deleteFile();',
               '  factory_dir.getChildFile("Wavetables").getChildFile("6 Saw Up.vitaltable").deleteFile();',
+              '  for (const char* sub : { "Presets", "Skins", "Wavetables", "Samples", "LFOs" }) {',
+              '    File user_sub = directory.getChildFile("User").getChildFile(sub);',
+              '    if (!user_sub.exists())',
+              '      user_sub.createDirectory();',
+              '  }',
               '  File lfo_dir = factory_dir.getChildFile("LFOs");',
               "  if (!lfo_dir.exists()) {",
               "    lfo_dir.createDirectory();",
@@ -313,26 +319,6 @@ jobs:
               "  }\n"
               "#endif\n"), 1)
           bgp.write_text(bt)
-
-          # 9. Flanger + Comb filter crash: one shader line puts a precision word in front
-          #    of an existing variable. Desktop GL ignores it; iPad's GLES rejects the
-          #    shader, the program is null and the app crashes when it's shown.
-          sh = Path("src/interface/look_and_feel/shaders.cpp")
-          st = sh.read_text()
-          bad = '"    " MEDIUMP " filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);'
-          assert bad in st, "shaders.cpp: comb shader line not found"
-          st = st.replace(bad, '"    filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);', 1)
-          sh.write_text(st)
-
-          # 9. Comb/Flanger response shader: one line had a precision qualifier with no type
-          #    ("mediump filter_input = ..."). Desktop hides it (empty qualifier), iOS GLES
-          #    refuses to compile it, which crashed Flanger and the Filter's Comb model.
-          sh = Path("src/interface/look_and_feel/shaders.cpp")
-          st = sh.read_text()
-          bad = '"    " MEDIUMP " filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);'
-          assert st.count(bad) == 1, "shaders.cpp: comb shader line not found exactly once"
-          st = st.replace(bad, '"    filter_input = complexMultiply(complexMultiply(filter_input, one_pole), high_pass2);', 1)
-          sh.write_text(st)
 
           print("All patches applied cleanly.")
           PY
