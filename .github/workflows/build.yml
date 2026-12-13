@@ -20,6 +20,13 @@ jobs:
       - name: Select Xcode
         run: xcodebuild -version
 
+      - name: List code that opens file pickers (for diagnosis)
+        run: |
+          echo "=== Files that open pickers ==="
+          grep -rIl "FileChooser\|browseForFile\|browseForDirectory" src | sort || true
+          echo "=== Lines ==="
+          grep -rIn "FileChooser\|browseForFile\|browseForDirectory" src | sort || true
+
       - name: Generate Vital app icon and patch project for iPad
         run: |
           python3 - <<'PY'
@@ -307,6 +314,9 @@ jobs:
               "      ios_base->second.first > 0 && ios_base->second.second > 0) {\n"
               "    float x_scale = (1.0f * ios_base->second.first) / ios_viewport[2];\n"
               "    float y_scale = (1.0f * ios_base->second.second) / ios_viewport[3];\n"
+              "    if (x_scale < 0.5f || x_scale > 2.0f || y_scale < 0.5f || y_scale > 2.0f) {\n"
+              "      ios_base->second = { (int)ios_viewport[2], (int)ios_viewport[3] };\n"
+              "      x_scale = 1.0f;\n      y_scale = 1.0f;\n    }\n"
               "    float width_end = -1.0f + 2.0f * x_scale * background_.getWidth() / background_image_.getWidth();\n"
               "    float height_end = 1.0f - 2.0f * y_scale * background_.getHeight() / background_image_.getHeight();\n"
               "    if (width_end != vertices_[8] || height_end != vertices_[5]) {\n"
